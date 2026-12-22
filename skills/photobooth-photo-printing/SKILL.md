@@ -75,56 +75,78 @@ Electron print rendering requires exact CSS rules to eliminate 1/4-inch white ma
 
 ## Electron Main Process Silent Print Implementation
 
+> [!CAUTION]
+> **Canon SELPHY `100×150mm` Page Size & Separate Temp Image File (CRITICAL)**:
+> 1. **NEVER** inline multi-megabyte `1200×1800` PNGs inside `loadURL('data:text/html,...')` or even inside the HTML string—write `photo.${ext}` as a separate binary file in `os.tmpdir()` alongside `print.html`, draw it onto a `1200×1800` `<canvas>` after `document.images[0].decode()`, and clean up the temp folder in `finally`.
+> 2. On **Canon SELPHY CP1500**, use `@page { size: 100mm 150mm; margin: 0; }` and `pageSize: { width: 100000, height: 150000 }, landscape: false` (Postcard `100×150mm` in microns). Sending `101600×152400` (`4×6 in`) can stall the SELPHY spooler in a permanent busy state. Always wrap `webContents.print(...)` in a `45s` timeout and call `printWindow.destroy()` in `finally`.
+
 ```javascript
 // In electron/main.cjs
-ipcMain.handle('print-photo', async (event, { imageBase64, printerName }) => {
-  return new Promise((resolve, reject) => {
-    const printWindow = new BrowserWindow({
+ipcMain.handle('print-photo', async (event, { imageBase64, printerName, copies = 1 }) => {
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/.exec(String(imageBase64 || ''));
+  const ext = match && match[1] === 'png' ? 'png' : 'jpg';
+  const bytes = Buffer.from(match ? match[2] : String(imageBase64 || '').replace(/^data:image\/\w+;base64,/, ''), 'base64');
+
+  let printDir = null;
+  let printWindow = null;
+  let timer = null;
+
+  try {
+    let resolvedDeviceName = printerName || undefined;
+    if (resolvedDeviceName && mainWindow) {
+      const available = await mainWindow.webContents.getPrintersAsync();
+      if (!available.some((p) => p.name === resolvedDeviceName)) {
+        resolvedDeviceName = undefined;
+      }
+    }
+
+    printWindow = new BrowserWindow({
       show: false,
-      webPreferences: {
-        nodeIntegration: false,
-        contextIsolation: true,
-      },
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
     });
 
-    const htmlContent = `
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <style>
-            @page { size: 4in 6in; margin: 0; }
-            body { margin: 0; padding: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; }
-            img { width: 100%; height: 100%; object-fit: cover; }
-          </style>
-        </head>
-        <body>
-          <img src="${imageBase64}" />
-        </body>
-      </html>
-    `;
+    printDir = fs.mkdtempSync(path.join(os.tmpdir(), 'photobooth-print-'));
+    const photoFileName = `photo.${ext}`;
+    fs.writeFileSync(path.join(printDir, photoFileName), bytes);
 
-    printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(htmlContent)}`);
+    const html = `<!doctype html><html><head><style>@page{size:100mm 150mm;margin:0}html,body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center}canvas{display:block;width:100%;height:100%;max-width:100vw;max-height:100vh;object-fit:contain}img{display:none}</style></head><body><canvas width="1200" height="1800"></canvas><img src="${photoFileName}"></body></html>`;
+    const htmlPath = path.join(printDir, 'print.html');
+    fs.writeFileSync(htmlPath, html, 'utf8');
 
-    printWindow.webContents.on('did-finish-load', () => {
+    await printWindow.loadFile(htmlPath);
+    await printWindow.webContents.executeJavaScript(`
+      document.images[0].decode().then(() => {
+        const ctx = document.querySelector('canvas').getContext('2d');
+        ctx.drawImage(document.images[0], 0, 0, 1200, 1800);
+      });
+    `);
+
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('Printer did not respond within 45s.')), 45000);
       printWindow.webContents.print(
         {
           silent: true,
           printBackground: true,
-          deviceName: printerName || undefined,
+          deviceName: resolvedDeviceName,
+          copies: Math.max(1, Math.min(10, Number(copies) || 1)),
           margins: { marginType: 'none' },
-          pageSize: { width: 101600, height: 152400 }, // 4x6 in microns
+          pageSize: { width: 100000, height: 150000 }, // 100x150mm (SELPHY Postcard)
+          landscape: false,
         },
-        (success, failureReason) => {
-          printWindow.close();
-          if (success) {
-            resolve({ success: true });
-          } else {
-            reject(new Error(failureReason));
-          }
-        }
+        (ok, reason) => (ok ? resolve() : reject(new Error(reason || 'Print failed')))
       );
     });
-  });
+
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err?.message || 'Print error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (printWindow && !printWindow.isDestroyed()) printWindow.destroy();
+    if (printDir) {
+      try { fs.rmSync(printDir, { recursive: true, force: true }); } catch {}
+    }
+  }
 });
 ```
 
