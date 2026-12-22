@@ -11,12 +11,22 @@ This skill provides the comprehensive hardware and software setup for profession
 
 ## Key Hardware Profiles
 
-1. **Canon SELPHY CP Series (CP1300 / CP1500)**:
-   - Paper Size: Postcard (4 x 6 in / 100 x 148 mm).
-   - Driver Setup: Install official Canon SELPHY driver, set Page Size to Postcard / Borderless.
-2. **DNP DP-QW410 Series**:
-   - Paper Size: 4 x 6 in (102 x 152 mm) or 4.5 x 8 in.
-   - Driver Setup: Install DNP QW410 driver, set Print Quality to Fine/Glossy, Auto Cut enabled.
+1. **Canon SELPHY CP1300 (Dedicated Official Driver)**:
+   - Paper Size: Postcard (`4 × 6 in` / `100 × 148 mm`).
+   - Driver Setup: Install Canon's official standalone Windows/macOS driver for CP1300 directly; set Page Size to Postcard / Borderless.
+2. **Canon SELPHY CP1500 (Windows 11 Native USB Workaround — CP1500 ONLY)**:
+   > [!IMPORTANT]
+   > **Scope: Canon SELPHY CP1500 on Windows 11 ONLY.** Do **not** apply this workaround to other printers (such as DNP DP-QW410 or Canon SELPHY CP1300) — other printers ship their own dedicated official Windows drivers natively and must use them directly.
+   - **Why CP1500 Needs Special Handling on Windows 11 USB**: Canon ships no standalone Windows driver for the CP1500, and over USB its `MI_00` interface (`VID_04A9&PID_3302`) advertises `USB\Class_07&SubClass_01&Prot_02` (`1284_CID_CA_YCC_ICP`, Bidirectional IEEE-1284) — **not** `Prot_04` (IPP-over-USB). As a result, Windows 11 binds `prnms013.inf` (*Generic printer device*) and does not auto-create an IPP print queue over USB, while `MI_01` (`Class_ff`) appears as an unknown device in Device Manager.
+   - **Verified Free Solution (No PrintFab, No WinUSB/Zadig USB Driver Replacement)**:
+     1. Stage Canon's free WHQL-signed **`Canon SELPHY CP910`** driver (`cny910x64.inf`, ~1.42 MB, same `1284_CID_CA_YCC_ICP` Canon SELPHY USB protocol) into the Windows Driver Store (`pnputil /add-driver cny910x64.inf /install` + `Add-PrinterDriver -Name "Canon SELPHY CP910"`).
+     2. Create a Windows print queue (e.g. `Canon SELPHY CP1500 (Native)`) bound to the CP1500's active `USB00x` port (`USBPRINT\CANONSELPHY_CP1500\*` → `Device Parameters\PortName`) — leaving `usbprint.sys` and any other printers untouched.
+     3. Set the queue's PrintTicket default to **`P borderless 4x6" 100x148mm` (`User0000000260`) + Portrait** (`HardMargin = 0.000 in`) via `Set-PrintConfiguration` so full-bleed black prints edge-to-edge with zero white borders after tearing the perforated tabs.
+     4. Compensate for Canon's ~2% per-side borderless overscan bleed using `F2` print-only calibration (`printFillColor: 'black'`, verified Egyptian Museum baseline: `Scale Down: 4%`, `Top: 10px`, `Bottom: 19px`, `Left: 2px`, `Right: 2px`).
+   - **Portable Multi-PC Kit**: Ship the 1.42 MB WHQL-signed `cny910x64.inf` folder alongside a self-elevating `Install-CP1500-Native.bat`/`.ps1` script to auto-detect `USB00x` and create/configure the queue offline on any fresh Windows 11 kiosk PC.
+3. **DNP DP-QW410 Series (Dedicated Official Driver)**:
+   - Paper Size: `4 × 6 in` (`102 × 152 mm`) or `4.5 × 8 in`.
+   - Driver Setup: Install the official DNP QW410 Windows/macOS driver directly; set Print Quality to Fine/Glossy, Auto Cut enabled.
 
 ## Electron Architecture for Silent Borderless Printing
 
@@ -76,9 +86,9 @@ Electron print rendering requires exact CSS rules to eliminate 1/4-inch white ma
 ## Electron Main Process Silent Print Implementation
 
 > [!CAUTION]
-> **Canon SELPHY `100×150mm` Page Size & Separate Temp Image File (CRITICAL)**:
-> 1. **NEVER** inline multi-megabyte `1200×1800` PNGs inside `loadURL('data:text/html,...')` or even inside the HTML string—write `photo.${ext}` as a separate binary file in `os.tmpdir()` alongside `print.html`, draw it onto a `1200×1800` `<canvas>` after `document.images[0].decode()`, and clean up the temp folder in `finally`.
-> 2. On **Canon SELPHY CP1500**, use `@page { size: 100mm 150mm; margin: 0; }` and `pageSize: { width: 100000, height: 150000 }, landscape: false` (Postcard `100×150mm` in microns). Sending `101600×152400` (`4×6 in`) can stall the SELPHY spooler in a permanent busy state. Always wrap `webContents.print(...)` in a `45s` timeout and call `printWindow.destroy()` in `finally`.
+> **Canon SELPHY `100×148mm` Page Size, Explicit `pageSize`, & Separate Temp Image File (CRITICAL)**:
+> 1. **NEVER** inline multi-megabyte `1200×1800` PNGs inside `loadURL('data:text/html,...')` or even inside the HTML string—write `photo.${ext}` as a separate binary file in `os.tmpdir()` alongside `print.html`, draw it onto a `1200×1800` `<canvas>` after `document.images[0].decode()`, and clean up the temp folder in `finally`. Also ensure `F2` **Test Print** converts asset URLs (like `./assets/Frame.png`) into genuine `data:image/png;base64,...` data URIs before calling `print-photo`.
+> 2. On **Canon SELPHY CP1500** (`P borderless 4x6" 100x148mm`), use `@page { size: 100mm 148mm; margin: 0; }` and **explicit** `margins: { marginType: 'none' }` + `pageSize: { width: 100000, height: 148000 }, landscape: false` (exact `100×148mm` postcard in microns). Do **not** omit `pageSize` or pass `marginType: 'printableArea'` on Electron 34 Windows—doing so can stall `webContents.print()` silently without invoking the callback or reaching the spooler. Always wrap `webContents.print(...)` in a `45s` timeout and call `printWindow.destroy()` in `finally`.
 
 ```javascript
 // In electron/main.cjs
@@ -109,7 +119,7 @@ ipcMain.handle('print-photo', async (event, { imageBase64, printerName, copies =
     const photoFileName = `photo.${ext}`;
     fs.writeFileSync(path.join(printDir, photoFileName), bytes);
 
-    const html = `<!doctype html><html><head><style>@page{size:100mm 150mm;margin:0}html,body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center}canvas{display:block;width:100%;height:100%;max-width:100vw;max-height:100vh;object-fit:contain}img{display:none}</style></head><body><canvas width="1200" height="1800"></canvas><img src="${photoFileName}"></body></html>`;
+    const html = `<!doctype html><html><head><style>@page{size:100mm 148mm;margin:0}html,body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center}canvas{display:block;width:100%;height:100%;max-width:100vw;max-height:100vh;object-fit:contain}img{display:none}</style></head><body><canvas width="1200" height="1800"></canvas><img src="${photoFileName}"></body></html>`;
     const htmlPath = path.join(printDir, 'print.html');
     fs.writeFileSync(htmlPath, html, 'utf8');
 
@@ -130,7 +140,7 @@ ipcMain.handle('print-photo', async (event, { imageBase64, printerName, copies =
           deviceName: resolvedDeviceName,
           copies: Math.max(1, Math.min(10, Number(copies) || 1)),
           margins: { marginType: 'none' },
-          pageSize: { width: 100000, height: 150000 }, // 100x150mm (SELPHY Postcard)
+          pageSize: { width: 100000, height: 148000 }, // 100x148mm (exact SELPHY Postcard)
           landscape: false,
         },
         (ok, reason) => (ok ? resolve() : reject(new Error(reason || 'Print failed')))
